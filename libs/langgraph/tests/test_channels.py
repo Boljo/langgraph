@@ -14,6 +14,10 @@ from langgraph._internal._typing import MISSING
 from langgraph.channels.binop import BinaryOperatorAggregate, _get_overwrite
 from langgraph.channels.delta import DeltaChannel
 from langgraph.channels.last_value import LastValue
+from langgraph.channels.named_barrier_value import (
+    NamedBarrierValue,
+    NamedBarrierValueAfterFinish,
+)
 from langgraph.channels.topic import Topic
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.errors import EmptyChannelError, InvalidUpdateError
@@ -90,6 +94,48 @@ def test_topic_accumulate() -> None:
     assert channel.get() == ["a", "b", "b", "c", "d", "d"]
     assert channel.update(["e"])
     assert channel.get() == ["a", "b", "b", "c", "d", "d", "e"]
+
+
+def test_checkpoint_isolation() -> None:
+    # Regression for #10184: checkpoint() must return a snapshot isolated from
+    # later in-place updates, and from_checkpoint() must not alias the caller's
+    # collection. Otherwise a captured checkpoint is silently corrupted (and
+    # racing a background serializer under durability="async").
+    topic = Topic(str, accumulate=True).from_checkpoint(MISSING)
+    topic.update(["a"])
+    topic_snapshot = topic.checkpoint()
+    topic.update(["b"])
+    assert topic_snapshot == ["a"]
+
+    barrier = NamedBarrierValue(str, {"a", "b"}).from_checkpoint(MISSING)
+    barrier.update(["a"])
+    barrier_snapshot = barrier.checkpoint()
+    barrier.update(["b"])
+    assert barrier_snapshot == {"a"}
+
+    after_finish = NamedBarrierValueAfterFinish(str, {"a", "b"}).from_checkpoint(
+        MISSING
+    )
+    after_finish.update(["a"])
+    after_finish_snapshot, _ = after_finish.checkpoint()
+    after_finish.update(["b"])
+    assert after_finish_snapshot == {"a"}
+
+    # Updating a channel restored via from_checkpoint() must not mutate the
+    # source checkpoint.
+    topic_checkpoint = ["a"]
+    Topic(str, accumulate=True).from_checkpoint(topic_checkpoint).update(["b"])
+    assert topic_checkpoint == ["a"]
+
+    barrier_checkpoint = {"a"}
+    NamedBarrierValue(str, {"a", "b"}).from_checkpoint(barrier_checkpoint).update(["b"])
+    assert barrier_checkpoint == {"a"}
+
+    after_finish_checkpoint = ({"a"}, False)
+    NamedBarrierValueAfterFinish(str, {"a", "b"}).from_checkpoint(
+        after_finish_checkpoint
+    ).update(["b"])
+    assert after_finish_checkpoint[0] == {"a"}
 
 
 def test_binop() -> None:
